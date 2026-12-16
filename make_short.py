@@ -19,7 +19,7 @@ TOPIC = os.environ.get("TOPIC", "POV: You wake up as a Roman gladiator 5 minutes
 VOICE = os.environ.get("VOICE", "en-US-AndrewNeural")
 SCENE_COUNT = int(os.environ.get("SCENE_COUNT", "6"))
 
-# Kalite ve kota dengesi: once gemini-3.5-flash dener, kota/erisim sorunu olursa flash-lite'a duser.
+# Once gemini-3.5-flash dener; zaman asimi, kota veya baglanti hatasi olursa otomatik flash-lite'a gecer.
 CUSTOM_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 MODEL_PRIORITY = [m for m in [CUSTOM_MODEL, "gemini-3.5-flash", "gemini-3.5-flash-lite"] if m]
 
@@ -60,30 +60,50 @@ def generate_script(topic: str, scene_count: int) -> dict:
         "generationConfig": {"responseMimeType": "application/json"},
     }
 
-    last_resp = None
+    last_error = None
     for model in MODEL_PRIORITY:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        print(f"Senaryo modeli deneniyor: {model}")
-        resp = requests.post(url, headers=headers, json=body, timeout=60)
-        if resp.ok:
-            print(f"Kullanilan model: {model}")
-            parts = resp.json()["candidates"][0]["content"]["parts"]
-            text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
-            raw = (text_parts[-1] if text_parts else parts[-1]["text"]).strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            return json.loads(raw)
+        read_timeout = 50 if "lite" not in model else 60
+        for attempt in range(1, 3):
+            print(f"Senaryo modeli deneniyor: {model} (deneme {attempt}/2)")
+            try:
+                resp = requests.post(url, headers=headers, json=body, timeout=(15, read_timeout))
+                if not resp.ok:
+                    last_error = f"{model} HTTP {resp.status_code}: {resp.text[:250]}"
+                    print(f"MODEL UYARI: {last_error}")
+                    if resp.status_code in (400, 401, 403):
+                        resp.raise_for_status()
+                    if resp.status_code == 404:
+                        break
+                    time.sleep(3)
+                    continue
 
-        last_resp = resp
-        print(f"MODEL UYARI ({model}): {resp.status_code} - {resp.text[:250]}")
-        if resp.status_code in (404, 429, 503):
-            continue
-        resp.raise_for_status()
+                data = resp.json()
+                parts = data["candidates"][0]["content"]["parts"]
+                text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
+                raw = (text_parts[-1] if text_parts else parts[-1]["text"]).strip()
+                if raw.startswith("```"):
+                    raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
 
-    if last_resp is not None:
-        print("GEMINI HATA:", last_resp.status_code, last_resp.text)
-        last_resp.raise_for_status()
-    raise RuntimeError("Hicbir Gemini modeli yanit vermedi.")
+                parsed = json.loads(raw)
+                if not isinstance(parsed.get("scenes"), list) or len(parsed["scenes"]) == 0:
+                    raise ValueError("Senaryo JSON icinde 'scenes' bos dondu.")
+                if not parsed.get("cover_title"):
+                    parsed["cover_title"] = topic[:30]
+
+                print(f"Basarili! Kullanilan model: {model}")
+                return parsed
+
+            except requests.exceptions.RequestException as e:
+                last_error = f"{model} ag/zaman asimi hatasi: {e}"
+                print(f"MODEL UYARI: {last_error}")
+                time.sleep(2)
+            except (KeyError, IndexError, ValueError, json.JSONDecodeError) as e:
+                last_error = f"{model} yanit ayristirma hatasi: {e}"
+                print(f"MODEL UYARI: {last_error}")
+                time.sleep(2)
+
+    raise RuntimeError(f"Hicbir Gemini modeli basarili yanit vermedi. Son hata: {last_error}")
 
 
 def generate_image(prompt: str, out_path: str):
@@ -93,18 +113,35 @@ def generate_image(prompt: str, out_path: str):
         "prompt": f"{prompt}, dark cinematic movie still, realistic lighting, dramatic shadows, 8k, no text, no watermark",
         "steps": 6,
     }
-    for attempt in range(1, 4):
-        resp = requests.post(url, headers=headers, json=payload, timeout=90)
-        if resp.ok:
-            img_b64 = resp.json()["result"]["image"]
+    last_error = None
+    for attempt in range(1, 5):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=(15, 90))
+            if not resp.ok:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                print(f"CLOUDFLARE UYARI (deneme {attempt}/4): {last_error}")
+                time.sleep(attempt * 3)
+                continue
+
+            ctype = resp.headers.get("content-type", "")
+            if "application/json" in ctype:
+                img_b64 = resp.json()["result"]["image"]
+                img_bytes = base64.b64decode(img_b64)
+            else:
+                img_bytes = resp.content
+
             with open(out_path, "wb") as f:
-                f.write(base64.b64decode(img_b64))
+                f.write(img_bytes)
+
+            with Image.open(out_path) as check_img:
+                check_img.verify()
             return
-        print(f"CLOUDFLARE UYARI (deneme {attempt}): {resp.status_code} - {resp.text[:200]}")
-        if attempt < 3:
+        except Exception as e:
+            last_error = str(e)
+            print(f"CLOUDFLARE UYARI (deneme {attempt}/4): {last_error}")
             time.sleep(attempt * 3)
-        else:
-            resp.raise_for_status()
+
+    raise RuntimeError(f"Cloudflare gorsel uretimi basarisiz: {last_error}")
 
 
 async def _edge_tts_once(text: str, voice: str, out_mp3: str, rate: str):
@@ -124,10 +161,8 @@ def make_tts(text: str, out_mp3: str):
             "en-US-GuyNeural",
             "en-GB-RyanNeural",
         ]
-    # Tekrarlanan sesleri kaldir
     voices = list(dict.fromkeys(fallback_voices))
 
-    # 1) Secili sesle 3 deneme + bekleme
     for attempt in range(1, 4):
         try:
             rate = "+6%" if attempt < 3 else "+0%"
@@ -138,7 +173,6 @@ def make_tts(text: str, out_mp3: str):
             print(f"Edge-TTS uyari ({voices[0]}, deneme {attempt}): {e}")
             time.sleep(attempt * 3)
 
-    # 2) Yedek dogal Edge-TTS seslerini dene
     for alt_voice in voices[1:]:
         try:
             print(f"Yedek ses deneniyor: {alt_voice}")
@@ -149,7 +183,6 @@ def make_tts(text: str, out_mp3: str):
             print(f"Yedek ses uyari ({alt_voice}): {e}")
             time.sleep(2)
 
-    # 3) Son care: Edge-TTS tamamen engellenirse gTTS ile videoyu kurtar
     print("Edge-TTS gecici olarak engellendi, gTTS yedegine geciliyor...")
     try:
         from gtts import gTTS
@@ -158,7 +191,15 @@ def make_tts(text: str, out_mp3: str):
         from gtts import gTTS
 
     lang_code = "tr" if VOICE.startswith("tr-") else "en"
-    gTTS(text=clean, lang=lang_code, slow=False).save(out_mp3)
+    for attempt in range(1, 3):
+        try:
+            gTTS(text=clean, lang=lang_code, slow=False).save(out_mp3)
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 1000:
+                return
+        except Exception as e:
+            print(f"gTTS uyari (deneme {attempt}): {e}")
+            time.sleep(3)
+    raise RuntimeError("Seslendirme uretilemedi.")
 
 
 def get_duration(media_path: str) -> float:
@@ -167,7 +208,7 @@ def get_duration(media_path: str) -> float:
         "-of", "default=noprint_wrappers=1:nokey=1", media_path,
     ]
     out = subprocess.check_output(cmd).decode().strip()
-    return float(out)
+    return max(float(out), 0.5)
 
 
 def fmt_ass_time(sec: float) -> str:
@@ -199,7 +240,7 @@ def build_subtitles(timings: list, out_ass: str):
             part_dur = dur * (len(chunk) / total_chars)
             t1 = fmt_ass_time(cursor)
             t2 = fmt_ass_time(cursor + part_dur)
-            clean = smart_upper(chunk).replace("\n", " ").replace("{", "").replace("}", "")
+            clean = smart_upper(chunk).replace("\n", " ").replace("\\", "").replace("{", "").replace("}", "")
             lines.append(f"Dialogue: 0,{t1},{t2},Default,,0,0,0,,{clean}\n")
             cursor += part_dur
 
@@ -298,7 +339,7 @@ def main():
         "ffmpeg", "-y", "-i", merged,
         "-vf", f"ass={ass_path}",
         "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-        "-c:a", "copy", "output/shorts.mp4",
+        "-c:a", "aac", "-b:a", "192k", "output/shorts.mp4",
     ], check=True)
 
     print("5/5 Kapak fotoğrafı hazırlanıyor...")
