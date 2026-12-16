@@ -8,13 +8,17 @@ import edge_tts
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-CF_ACCOUNT = os.environ["CF_ACCOUNT_ID"]
-CF_TOKEN = os.environ["CF_API_TOKEN"]
+GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
+CF_ACCOUNT = os.environ["CF_ACCOUNT_ID"].strip()
+CF_TOKEN = os.environ["CF_API_TOKEN"].strip()
 
 TOPIC = os.environ.get("TOPIC", "POV: You wake up as a Roman gladiator 5 minutes before entering the Colosseum")
 VOICE = os.environ.get("VOICE", "en-US-AndrewNeural")
 SCENE_COUNT = int(os.environ.get("SCENE_COUNT", "6"))
+
+# Kalite ve kota dengesi: once gemini-3.5-flash dener, kota/erisim sorunu olursa flash-lite'a duser.
+CUSTOM_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
+MODEL_PRIORITY = [m for m in [CUSTOM_MODEL, "gemini-3.5-flash", "gemini-3.5-flash-lite"] if m]
 
 os.makedirs("work", exist_ok=True)
 os.makedirs("output", exist_ok=True)
@@ -28,7 +32,6 @@ def smart_upper(text: str) -> str:
 
 def generate_script(topic: str, scene_count: int) -> dict:
     lang = "Turkish" if VOICE.startswith("tr-") else "English"
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     prompt = (
         f'Topic: "{topic}"\n'
         f"Write a gripping, viral YouTube Shorts script in {lang} using an immersive second-person POV survival storytelling style.\n"
@@ -47,14 +50,31 @@ def generate_script(topic: str, scene_count: int) -> dict:
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    resp = requests.post(url, headers=headers, json=body, timeout=60)
-    if not resp.ok:
-        print("GEMINI HATA:", resp.status_code, resp.text)
+
+    last_resp = None
+    for model in MODEL_PRIORITY:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        print(f"Senaryo modeli deneniyor: {model}")
+        resp = requests.post(url, headers=headers, json=body, timeout=60)
+        if resp.ok:
+            print(f"Kullanilan model: {model}")
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
+            raw = (text_parts[-1] if text_parts else parts[-1]["text"]).strip()
+            if raw.startswith("```"):
+                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            return json.loads(raw)
+
+        last_resp = resp
+        print(f"MODEL UYARI ({model}): {resp.status_code} - {resp.text[:250]}")
+        if resp.status_code in (404, 429, 503):
+            continue
         resp.raise_for_status()
-    raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    if raw.startswith("```"):
-        raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    return json.loads(raw)
+
+    if last_resp is not None:
+        print("GEMINI HATA:", last_resp.status_code, last_resp.text)
+        last_resp.raise_for_status()
+    raise RuntimeError("Hicbir Gemini modeli yanit vermedi.")
 
 
 def generate_image(prompt: str, out_path: str):
