@@ -1,0 +1,56 @@
+name: AI Shorts Uretici
+
+on:
+  workflow_dispatch:
+    inputs:
+      konu:
+        description: "Video konusu"
+        required: true
+        default: "Osmanli tarihinde az bilinen 3 ilginc olay"
+      ses:
+        description: "Seslendirmen"
+        type: choice
+        default: "tr-TR-AhmetNeural"
+        options:
+          - tr-TR-AhmetNeural
+          - tr-TR-EmelNeural
+          - en-US-AndrewNeural
+          - en-US-AvaNeural
+      sahne_sayisi:
+        description: "Sahne sayisi (4-7 arasi onerilir)"
+        required: true
+        default: "5"
+
+jobs:
+  build-short:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: FFmpeg ve Turkce font kurulumu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Python paketlerini kur
+        run: pip install -r requirements.txt
+
+      - name: Shorts videosunu uret
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          TOPIC: ${{ inputs.konu }}
+          VOICE: ${{ inputs.ses }}
+          SCENE_COUNT: ${{ inputs.sahne_sayisi }}
+        run: python make_short.py
+
+      - name: Video ve kapagi paketle
+        uses: actions/upload-artifact@v4
+        with:
+          name: hazir-shorts
+          path: output/
