@@ -12,9 +12,9 @@ GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 CF_ACCOUNT = os.environ["CF_ACCOUNT_ID"]
 CF_TOKEN = os.environ["CF_API_TOKEN"]
 
-TOPIC = os.environ.get("TOPIC", "Uzayda bilinen en garip 3 gezegen")
-VOICE = os.environ.get("VOICE", "tr-TR-AhmetNeural")
-SCENE_COUNT = int(os.environ.get("SCENE_COUNT", "5"))
+TOPIC = os.environ.get("TOPIC", "POV: You wake up as a Roman gladiator 5 minutes before entering the Colosseum")
+VOICE = os.environ.get("VOICE", "en-US-AndrewNeural")
+SCENE_COUNT = int(os.environ.get("SCENE_COUNT", "6"))
 
 os.makedirs("work", exist_ok=True)
 os.makedirs("output", exist_ok=True)
@@ -27,13 +27,198 @@ def smart_upper(text: str) -> str:
 
 
 def generate_script(topic: str, scene_count: int) -> dict:
-    lang = "Türkçe" if VOICE.startswith("tr-") else "İngilizce"
+    lang = "Turkish" if VOICE.startswith("tr-") else "English"
     url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    prompt = f"""
-Konu: "{topic}"
-YouTube Shorts için çok akıcı, merak uyandıran bir senaryo yaz.
-Kurallar:
-- Toplam {scene_count} sahne olsun.
-- İlk sahne izleyiciyi ilk 2 saniyede yakalayan güçlü bir kanca (hook) olsun.
-- Her sahnenin "narration" alanı 1-2 kısa, vurucu {lang} cümle olsun (toplam video ~35-50 saniye).
-- Her sahnenin "image_prompt" alanı İngilizce, sinematik, yüksek detaylı, merkezde net objeli, dikey kompozisyona uygun, yazıs
+    prompt = (
+        f'Topic: "{topic}"\n'
+        f"Write a gripping, viral YouTube Shorts script in {lang} using an immersive second-person POV survival storytelling style.\n"
+        "Rules:\n"
+        f"- Exactly {scene_count} scenes.\n"
+        "- Scene 1 MUST be an instant 2-second hook dropping the viewer straight into danger or sensory detail (never say 'In this video' or 'Welcome').\n"
+        "- Each scene's 'narration' must be 1-2 short, punchy, dramatic sentences (total video ~40-50 seconds).\n"
+        "- The final scene must end with a chilling twist or a survival question that sparks comments.\n"
+        "- Each scene's 'image_prompt' must be in English: dark cinematic historical realism, moody dramatic lighting, 35mm film grain, ultra detailed, vertical 9:16 composition, centered subject, NO text, NO letters, NO watermark.\n"
+        "- 'cover_title' must be a bold 2-4 word viral title in the same language as the narration.\n\n"
+        "Return ONLY valid JSON in this exact format:\n"
+        '{"cover_title": "SHORT VIRAL TITLE", "scenes": [{"narration": "Sentence here.", "image_prompt": "Dark cinematic historical scene, moody torchlight, 35mm film, ultra detailed, no text"}]}'
+    )
+    headers = {"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    resp = requests.post(url, headers=headers, json=body, timeout=60)
+    if not resp.ok:
+        print("GEMINI HATA:", resp.status_code, resp.text)
+        resp.raise_for_status()
+    raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    if raw.startswith("```"):
+        raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return json.loads(raw)
+
+
+def generate_image(prompt: str, out_path: str):
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    headers = {"Authorization": f"Bearer {CF_TOKEN}", "Content-Type": "application/json"}
+    payload = {
+        "prompt": f"{prompt}, dark cinematic movie still, realistic lighting, dramatic shadows, 8k, no text, no watermark",
+        "steps": 6,
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=90)
+    if not resp.ok:
+        print("CLOUDFLARE HATA:", resp.status_code, resp.text)
+        resp.raise_for_status()
+    img_b64 = resp.json()["result"]["image"]
+    with open(out_path, "wb") as f:
+        f.write(base64.b64decode(img_b64))
+
+
+async def make_tts(text: str, out_mp3: str):
+    communicate = edge_tts.Communicate(text, VOICE, rate="+6%")
+    await communicate.save(out_mp3)
+
+
+def get_duration(media_path: str) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", media_path,
+    ]
+    out = subprocess.check_output(cmd).decode().strip()
+    return float(out)
+
+
+def fmt_ass_time(sec: float) -> str:
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def build_subtitles(timings: list, out_ass: str):
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1080\n"
+        "PlayResY: 1920\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,DejaVu Sans,76,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,360,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    lines = [header]
+    for start, dur, text in timings:
+        words = text.split()
+        chunks = [" ".join(words[i:i + 3]) for i in range(0, len(words), 3)]
+        total_chars = max(sum(len(c) for c in chunks), 1)
+        cursor = start
+        for chunk in chunks:
+            part_dur = dur * (len(chunk) / total_chars)
+            t1 = fmt_ass_time(cursor)
+            t2 = fmt_ass_time(cursor + part_dur)
+            clean = smart_upper(chunk).replace("\n", " ").replace("{", "").replace("}", "")
+            lines.append(f"Dialogue: 0,{t1},{t2},Default,,0,0,0,,{clean}\n")
+            cursor += part_dur
+
+    with open(out_ass, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+def make_scene_clip(img_path: str, audio_path: str, duration: float, out_mp4: str, index: int):
+    fps = 30
+    frames = max(int(duration * fps) + 2, 30)
+    z_expr = "min(zoom+0.0012,1.18)" if index % 2 == 0 else "if(lte(zoom,1.0),1.18,max(1.001,zoom-0.0012))"
+    vf = (
+        "scale=1440:2560:force_original_aspect_ratio=increase,"
+        "crop=1440:2560,"
+        f"zoompan=z='{z_expr}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps={fps}"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-i", img_path, "-i", audio_path,
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-r", str(fps),
+        "-t", f"{duration:.3f}", out_mp4,
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def make_thumbnail(img_path: str, title: str, out_png: str):
+    img = Image.open(img_path).convert("RGBA")
+    target_w, target_h = 1080, 1920
+    scale = max(target_w / img.width, target_h / img.height)
+    img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
+    left = (img.width - target_w) // 2
+    top = (img.height - target_h) // 2
+    img = img.crop((left, top, left + target_w, top + target_h))
+
+    overlay = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 100))
+    img = Image.alpha_composite(img, overlay).convert("RGB")
+
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 96)
+    wrapped = textwrap.fill(smart_upper(title), width=14)
+    bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center", spacing=18)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    x = (target_w - tw) // 2
+    y = (target_h - th) // 2
+
+    draw.multiline_text(
+        (x, y), wrapped, font=font, fill=(255, 230, 0),
+        align="center", spacing=18, stroke_width=10, stroke_fill=(0, 0, 0),
+    )
+    img.save(out_png)
+
+
+def main():
+    print("1/5 Senaryo yazılıyor...")
+    script = generate_script(TOPIC, SCENE_COUNT)
+    with open("output/senaryo.json", "w", encoding="utf-8") as f:
+        json.dump(script, f, ensure_ascii=False, indent=2)
+
+    scenes = script["scenes"]
+    clip_paths = []
+    timings = []
+    current_time = 0.0
+
+    for i, sc in enumerate(scenes):
+        print(f"2/5 Sahne {i+1}/{len(scenes)} hazırlanıyor...")
+        img_path = f"work/scene_{i}.jpg"
+        mp3_path = f"work/scene_{i}.mp3"
+        mp4_path = f"work/scene_{i}.mp4"
+
+        generate_image(sc["image_prompt"], img_path)
+        asyncio.run(make_tts(sc["narration"], mp3_path))
+        dur = get_duration(mp3_path) + 0.15
+
+        make_scene_clip(img_path, mp3_path, dur, mp4_path, i)
+        clip_paths.append(mp4_path)
+        timings.append((current_time, dur, sc["narration"]))
+        current_time += dur
+
+    print("3/5 Altyazı oluşturuluyor...")
+    ass_path = "work/subtitles.ass"
+    build_subtitles(timings, ass_path)
+
+    print("4/5 Sahneler birleştiriliyor ve altyazı gömülüyor...")
+    list_path = "work/list.txt"
+    with open(list_path, "w", encoding="utf-8") as f:
+        for p in clip_paths:
+            f.write(f"file '{os.path.abspath(p)}'\n")
+
+    merged = "work/merged.mp4"
+    subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", merged], check=True)
+    subprocess.run([
+        "ffmpeg", "-y", "-i", merged,
+        "-vf", f"ass={ass_path}",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+        "-c:a", "copy", "output/shorts.mp4",
+    ], check=True)
+
+    print("5/5 Kapak fotoğrafı hazırlanıyor...")
+    make_thumbnail("work/scene_0.jpg", script["cover_title"], "output/kapak.png")
+    print("Tamamlandı! Çıktılar output/ klasöründe.")
+
+
+if __name__ == "__main__":
+    main()
