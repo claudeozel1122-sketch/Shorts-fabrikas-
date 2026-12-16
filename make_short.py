@@ -2,8 +2,11 @@ import asyncio
 import base64
 import json
 import os
+import re
 import subprocess
+import sys
 import textwrap
+import time
 import edge_tts
 import requests
 from PIL import Image, ImageDraw, ImageFont
@@ -28,6 +31,12 @@ def smart_upper(text: str) -> str:
     if VOICE.startswith("tr-"):
         return text.replace("i", "İ").replace("ı", "I").upper()
     return text.upper()
+
+
+def clean_tts_text(text: str) -> str:
+    text = re.sub(r"[*_`#<>]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 
 def generate_script(topic: str, scene_count: int) -> dict:
@@ -84,18 +93,72 @@ def generate_image(prompt: str, out_path: str):
         "prompt": f"{prompt}, dark cinematic movie still, realistic lighting, dramatic shadows, 8k, no text, no watermark",
         "steps": 6,
     }
-    resp = requests.post(url, headers=headers, json=payload, timeout=90)
-    if not resp.ok:
-        print("CLOUDFLARE HATA:", resp.status_code, resp.text)
-        resp.raise_for_status()
-    img_b64 = resp.json()["result"]["image"]
-    with open(out_path, "wb") as f:
-        f.write(base64.b64decode(img_b64))
+    for attempt in range(1, 4):
+        resp = requests.post(url, headers=headers, json=payload, timeout=90)
+        if resp.ok:
+            img_b64 = resp.json()["result"]["image"]
+            with open(out_path, "wb") as f:
+                f.write(base64.b64decode(img_b64))
+            return
+        print(f"CLOUDFLARE UYARI (deneme {attempt}): {resp.status_code} - {resp.text[:200]}")
+        if attempt < 3:
+            time.sleep(attempt * 3)
+        else:
+            resp.raise_for_status()
 
 
-async def make_tts(text: str, out_mp3: str):
-    communicate = edge_tts.Communicate(text, VOICE, rate="+6%")
+async def _edge_tts_once(text: str, voice: str, out_mp3: str, rate: str):
+    communicate = edge_tts.Communicate(text, voice, rate=rate)
     await communicate.save(out_mp3)
+
+
+def make_tts(text: str, out_mp3: str):
+    clean = clean_tts_text(text)
+    if VOICE.startswith("tr-"):
+        fallback_voices = [VOICE, "tr-TR-AhmetNeural", "tr-TR-EmelNeural"]
+    else:
+        fallback_voices = [
+            VOICE,
+            "en-US-BrianNeural",
+            "en-US-ChristopherNeural",
+            "en-US-GuyNeural",
+            "en-GB-RyanNeural",
+        ]
+    # Tekrarlanan sesleri kaldir
+    voices = list(dict.fromkeys(fallback_voices))
+
+    # 1) Secili sesle 3 deneme + bekleme
+    for attempt in range(1, 4):
+        try:
+            rate = "+6%" if attempt < 3 else "+0%"
+            asyncio.run(_edge_tts_once(clean, voices[0], out_mp3, rate))
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 1000:
+                return
+        except Exception as e:
+            print(f"Edge-TTS uyari ({voices[0]}, deneme {attempt}): {e}")
+            time.sleep(attempt * 3)
+
+    # 2) Yedek dogal Edge-TTS seslerini dene
+    for alt_voice in voices[1:]:
+        try:
+            print(f"Yedek ses deneniyor: {alt_voice}")
+            asyncio.run(_edge_tts_once(clean, alt_voice, out_mp3, "+5%"))
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 1000:
+                return
+        except Exception as e:
+            print(f"Yedek ses uyari ({alt_voice}): {e}")
+            time.sleep(2)
+
+    # 3) Son care: Edge-TTS tamamen engellenirse gTTS ile videoyu kurtar
+    print("Edge-TTS gecici olarak engellendi, gTTS yedegine geciliyor...")
+    try:
+        from gtts import gTTS
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gTTS"], check=True)
+        from gtts import gTTS
+
+    lang_code = "tr" if VOICE.startswith("tr-") else "en"
+    gTTS(text=clean, lang=lang_code, slow=False).save(out_mp3)
 
 
 def get_duration(media_path: str) -> float:
@@ -157,7 +220,7 @@ def make_scene_clip(img_path: str, audio_path: str, duration: float, out_mp4: st
         "ffmpeg", "-y", "-i", img_path, "-i", audio_path,
         "-vf", vf,
         "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-r", str(fps),
+        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k", "-r", str(fps),
         "-t", f"{duration:.3f}", out_mp4,
     ]
     subprocess.run(cmd, check=True)
@@ -176,7 +239,10 @@ def make_thumbnail(img_path: str, title: str, out_png: str):
     img = Image.alpha_composite(img, overlay).convert("RGB")
 
     draw = ImageDraw.Draw(img)
-    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 96)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 96)
+    except OSError:
+        font = ImageFont.load_default()
     wrapped = textwrap.fill(smart_upper(title), width=14)
     bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center", spacing=18)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -208,7 +274,7 @@ def main():
         mp4_path = f"work/scene_{i}.mp4"
 
         generate_image(sc["image_prompt"], img_path)
-        asyncio.run(make_tts(sc["narration"], mp3_path))
+        make_tts(sc["narration"], mp3_path)
         dur = get_duration(mp3_path) + 0.15
 
         make_scene_clip(img_path, mp3_path, dur, mp4_path, i)
