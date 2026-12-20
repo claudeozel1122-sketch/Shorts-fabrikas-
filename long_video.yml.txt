@@ -1,0 +1,68 @@
+name: 16-9 Uzun Belgesel Uretici
+
+on:
+  workflow_dispatch:
+    inputs:
+      konu:
+        description: "Video konusu (Ingilizce veya Turkce yazabilirsin)"
+        required: true
+        default: "What it actually felt like to survive the year 536 AD"
+      sure_dk:
+        description: "Hedef sure (dakika: 4, 5, 6, 7)"
+        required: true
+        default: "5"
+      ses:
+        description: "Anlatici sesi"
+        type: choice
+        default: "en-US-AndrewNeural"
+        options:
+          - en-US-AndrewNeural
+          - en-US-BrianNeural
+          - en-GB-RyanNeural
+          - en-US-ChristopherNeural
+          - en-US-AvaNeural
+      altyazi:
+        description: "Altyazi"
+        type: choice
+        default: "on"
+        options:
+          - "on"
+          - "off"
+
+jobs:
+  build-long-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: FFmpeg ve font kurulumu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Python paketlerini kur
+        run: pip install -U edge-tts requests pillow
+
+      - name: 16-9 Uzun videoyu uret ve Telegram'a gonder
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TOPIC: ${{ inputs.konu }}
+          DURATION_MIN: ${{ inputs.sure_dk }}
+          VOICE: ${{ inputs.ses }}
+          SUBTITLES: ${{ inputs.altyazi }}
+        run: python make_long.py
+
+      - name: Dosyalari yedekle (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: hazir-uzun-video
+          path: output/
