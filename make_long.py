@@ -30,7 +30,13 @@ SUBTITLES_ON = os.environ.get("SUBTITLES", "on").strip().lower() != "off"
 CUSTOM_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 MODEL_PRIORITY = [m for m in [CUSTOM_MODEL, "gemini-3.5-flash", "gemini-3.5-flash-lite"] if m]
 
-CF_SUPPORTS_DIMS = True
+# Gorsel modelleri (birincil: Leonardo Phoenix 1.0 - gercek negative_prompt + 16:9; yedek: Flux 1 Schnell)
+PRIMARY_IMAGE_MODEL = os.environ.get("CF_IMAGE_MODEL", "@cf/leonardo/phoenix-1.0").strip() or "@cf/leonardo/phoenix-1.0"
+FALLBACK_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
+CF_PHOENIX_AVAILABLE = True
+CF_FLUX_SUPPORTS_DIMS = True
+IMAGE_STATS = {"primary": 0, "fallback": 0}
 
 # Konusma hizi hedefi: dakika basina kelime (Andrew sesi + duraklamalar ile ~5:00 icin)
 WORDS_PER_MIN = 163
@@ -38,12 +44,33 @@ WORDS_PER_MIN = 163
 # Altyazi satir ayarlari
 MAX_SUB_CHARS = 42
 
-# Gorsel kurallari (Flux negatif prompt desteklemedigi icin pozitif/kati ifadeler)
-EMPTY_PHRASE = "completely empty, deserted, zero people, no humans, no silhouettes"
-NO_TEXT_PHRASE = "blank surfaces, no text, no numbers, no signs, no lettering"
+# Bos sahne tespiti (pozitif prompta asla "no humans/no text" yazilmaz - Pembe Fil hatasini onlemek icin)
 EMPTY_HINTS = re.compile(
-    r"\b(empty|deserted|abandoned|vacant|uninhabited|ghost town|nobody|no one|lifeless|unpeopled|barren)\b",
+    r"\b(empty|deserted|abandoned|vacant|uninhabited|unmanned|ghost ship|ghost town|lifeless|still life|solitary)\b",
     re.IGNORECASE,
+)
+PERSON_HINTS = re.compile(
+    r"\b(captain|sailor|sailors|crew|man|men|woman|women|girl|boy|child|keeper|keepers|soldier|soldiers|"
+    r"person|people|worker|workers|villager|villagers|hand|hands|portrait|face|faces)\b",
+    re.IGNORECASE,
+)
+PINK_ELEPHANT_RE = re.compile(
+    r",?\s*\b(?:zero|no|without(?:\s+any)?)\s+"
+    r"(?:people|persons?|humans?|sailors?|crew|figures?|silhouettes?|crowds?|faces?|"
+    r"text|letters?|lettering|words?|numbers?|digits?|signs?|signage|banners?|labels?|logos?|watermarks?|"
+    r"anachronisms?|modern\s+\w+|plastic\s+\w+|glossy\s+\w+)\b",
+    re.IGNORECASE,
+)
+
+BASE_NEGATIVE_PROMPT = (
+    "text, letters, words, typography, handwriting, calligraphy, signs, signage, shop signs, banners, "
+    "labels, numbers, digits, logos, watermark, signature, modern objects, modern boat, motorboat, yacht, "
+    "spiral notebook, modern clothing, hoodie, baseball cap, electric light, telephone wires, plastic skin, "
+    "glossy 3d render, cgi, cartoon, anime, medieval fantasy armor, fantasy dagger, blurry, deformed, extra limbs"
+)
+EMPTY_NEGATIVE_PREFIX = (
+    "people, person, human, humans, man, woman, child, sailor, sailors, crew, figure, figures, "
+    "silhouette, silhouettes, shadow of person, crowd, bystander, face, faces, hands, body, "
 )
 
 os.makedirs("work", exist_ok=True)
@@ -169,6 +196,7 @@ def generate_script(topic: str, duration_min: int) -> dict:
         "- Use small everyday words: 'start' not 'commence', 'use' not 'utilize', 'about' not 'approximately', 'people' not 'individuals', "
         "'so' not 'consequently', 'but' not 'nevertheless', 'show' not 'demonstrate', 'enough' not 'sufficient', 'got' not 'obtained', "
         "'lots of' not 'numerous', 'after' not 'subsequently'.\n"
+        "- Keep period vocabulary natural and avoid modern tech slang like 'timestamp' or 'data point' for historical eras.\n"
         "- Talk to the viewer as 'you' now and then ('You'd wake up cold.'), but don't overdo it.\n"
         "- Sentence rhythm: mix fragments ('Nothing.' 'Not that night.') with normal flowing sentences. "
         "Keep every sentence under about 22 words. Starting a sentence with 'And', 'But' or 'So' is fine.\n"
@@ -204,31 +232,29 @@ def generate_script(topic: str, duration_min: int) -> dict:
     )
 
     visual_rules = (
-        "VISUAL RULES (ART BIBLE + STRICT IMAGE RULES):\n"
+        "VISUAL RULES (ART BIBLE + STRICT POSITIVE-ONLY IMAGE PROMPTS):\n"
         "- First define 'visual_bible': a single locked photographic/cinematic documentary style, consistent color palette, "
         "authentic historical era details, and lighting so every scene looks like it came from the SAME film.\n"
         "- Every scene's 'image_prompt' MUST describe a concrete 16:9 widescreen film frame that matches exactly what that scene's narration is about.\n"
         "- Vary camera angles across consecutive scenes (wide establishing shot, medium atmospheric shot, over-the-shoulder view, "
         "close-up of hands/objects/textures, moody interior shot).\n"
-        "- The image model is weak and very literal. It draws exactly what you write, and it invents people and writing if you let it. So follow these rules strictly:\n"
-        "  RULE 1 - EMPTY PLACES: If the narration says a place is empty, abandoned, silent, deserted, or that nobody came or nobody was there, "
-        "set \"empty_scene\": true for that scene and its image_prompt MUST contain this exact phrase: "
-        f"\"{EMPTY_PHRASE}\". "
-        "Describe only architecture, objects, weather, light and textures in that frame. Never mention villagers, figures, crowds, "
-        "shadows of people or silhouettes in an empty scene. For every other scene set \"empty_scene\": false.\n"
-        "  RULE 2 - NO WRITING OF ANY KIND: every image_prompt MUST end with this exact phrase: "
-        f"\"{NO_TEXT_PHRASE}\". "
-        "Never make books, scrolls, manuscripts, banners, shop signs, maps, tombstones, coins, inscriptions, calendars or clocks the subject of a frame. "
-        "If one must appear, describe it as blank, seen from behind, or out of focus.\n"
-        "  RULE 3 - PEOPLE: show at most 1-3 people per frame, usually from behind, in profile, far away, or just their hands. "
-        "No crowds, no huge faces staring into the camera. Prefer environments, objects, hands and textures over faces.\n"
-        "  RULE 4 - HISTORICAL CONSISTENCY: every image_prompt must be historically correct for the exact place and year of the story. "
-        "Name the real materials, buildings, clothing and tools of that region and era (use your era_constraints). "
-        "Keep the same location, season and weather as the neighboring scenes unless the narration moves somewhere else. "
-        "NO anachronisms: no modern ruins in ancient scenes, no glass windows or chimneys where they didn't exist, "
-        "no armor or weapons from the wrong era, no modern fabrics, no electric light, no wires, no plastic, no glossy AI skin.\n"
-        "  RULE 5 - ONE CLEAR SUBJECT: each image_prompt is 25-60 words of concrete nouns and visible details only. "
-        "No metaphors and no abstract words (no 'despair', 'doom', 'hopelessness'). Describe only what a camera can see.\n\n"
+        "- CRITICAL RULE 1 - POSITIVE WORDS ONLY (NO PINK ELEPHANTS): Our image engine has a separate negative_prompt handled in code. "
+        "In 'image_prompt', NEVER write negative phrases like 'no people', 'zero people', 'no humans', 'no silhouettes', "
+        "'no text', 'no letters', 'no signs', 'no numbers', 'no watermark', or 'no modern objects'. "
+        "Describe ONLY what SHOULD be physically visible in the frame.\n"
+        "- CRITICAL RULE 2 - EMPTY SCENES: Whenever the narration describes an empty, abandoned, deserted, unmanned, or silent place "
+        "(or that everyone vanished / nobody was there), set \"empty_scene\": true. "
+        "In that scene's 'image_prompt', write a pure architectural or still-life shot of inanimate objects, empty spaces, weather, and light ONLY. "
+        "Do NOT mention people, sailors, villagers, figures, shadows, or silhouettes anywhere in that prompt. "
+        "For scenes that intentionally include people, set \"empty_scene\": false.\n"
+        "- CRITICAL RULE 3 - EXACT PERIOD OBJECTS (NO GENERIC MODERN NOUNS): Never write bare generic words like 'ship', 'boat', 'book', 'notebook', 'sword', or 'house'. "
+        "Always name the exact historical form and material for the exact year and place "
+        "(for example: '1872 two-masted wooden sailing brigantine with weathered dark timber hull and canvas sails', "
+        "'closed 19th-century dark leather-bound ship ledger on a scarred oak desk', '19th-century brass-hilted naval cutlass').\n"
+        "- CRITICAL RULE 4 - AVOID TEXT-PRONE SURFACES: Never frame shopfronts, painted wooden signs, street banners, open handwritten pages, "
+        "labeled crates, tombstones, clocks, or painted hull lettering. Focus on natural textures, timber, stone, sea mist, rope, lantern glow, and overcast light.\n"
+        "- CRITICAL RULE 5 - PEOPLE & COMPOSITION: When empty_scene is false, show at most 1-3 people, usually from behind, in profile, distant, or just weathered hands at work. "
+        "Keep each image_prompt to 25-55 words of concrete visible nouns, lighting, and camera framing only (no abstract words like 'doom' or 'mystery').\n\n"
     )
 
     schema = (
@@ -238,13 +264,13 @@ def generate_script(topic: str, duration_min: int) -> dict:
         '  "youtube_description": "2-3 compelling natural sentences describing the story + 3 relevant hashtags.",\n'
         '  "cover_title": "2 TO 4 WORD PUNCHY THUMBNAIL TEXT",\n'
         '  "visual_bible": {\n'
-        '    "style_prefix": "35mm historical documentary film still, muted earthy cinema palette, natural overcast and firelight, authentic worn textures, subtle film grain, widescreen 16:9",\n'
-        '    "era_constraints": "Exact period architecture, building materials, clothing, tools and landscape of the specific place and year, to keep consistent across every shot"\n'
+        '    "style_prefix": "35mm historical documentary film still, muted earthy cinema palette, natural overcast and lantern light, authentic weathered textures, subtle film grain, widescreen 16:9",\n'
+        '    "era_constraints": "Exact period architecture, building materials, clothing, tools and landscape of the specific place and year, described in purely positive visual terms"\n'
         "  },\n"
         '  "scenes": [\n'
-        '    {"section": "hook", "narration": "Spoken lines here.", "empty_scene": false, "image_prompt": "Wide establishing shot of ... blank surfaces, no text, no numbers, no signs, no lettering"},\n'
-        '    {"section": "body", "narration": "Spoken lines here.", "empty_scene": false, "image_prompt": "Close-up of ... blank surfaces, no text, no numbers, no signs, no lettering"},\n'
-        '    {"section": "outro", "narration": "Spoken lines here.", "empty_scene": true, "image_prompt": "Atmospheric wide shot of ... completely empty, deserted, zero people, no humans, no silhouettes ... blank surfaces, no text, no numbers, no signs, no lettering"}\n'
+        '    {"section": "hook", "narration": "Spoken lines here.", "empty_scene": true, "image_prompt": "Wide establishing shot of an abandoned 1872 wooden brigantine drifting in heavy Atlantic fog, slack canvas sails, slick timber deck with coiled hemp rope, moody overcast light"},\n'
+        '    {"section": "body", "narration": "Spoken lines here.", "empty_scene": false, "image_prompt": "Close-up of weathered hands lifting a brass oil lantern inside a dark timber cabin, warm flickering light on rough oak planks"},\n'
+        '    {"section": "outro", "narration": "Spoken lines here.", "empty_scene": true, "image_prompt": "Atmospheric wide shot of dark gray ocean swells fading into cold sea mist beneath a low overcast sky, distant wooden hull vanishing into fog"}\n'
         "  ]\n"
         "}"
     )
@@ -334,93 +360,188 @@ def prepare_widescreen_image(raw_path: str, out_path: str):
         img.save(out_path, quality=94)
 
 
+def sanitize_positive_prompt(text: str) -> str:
+    """Pozitif prompta yanlislikla sizmis 'no humans/no text' gibi Pembe Fil ifadelerini temizler."""
+    cleaned = PINK_ELEPHANT_RE.sub("", text)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\.\s*\.+", ".", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.")
+    return cleaned
+
+
 def is_empty_scene(scene: dict) -> bool:
-    """Sahne bos/terk edilmis bir mekan mi? LLM bayragi veya image_prompt anahtar kelimeleri."""
+    """Sahne bos/terk edilmis bir mekan mi? LLM bayragi veya guvenli anahtar kelime kontrolu."""
     flag = scene.get("empty_scene")
     if isinstance(flag, str):
         flag = flag.strip().lower() == "true"
     if flag is True:
         return True
-    return bool(EMPTY_HINTS.search(str(scene.get("image_prompt", ""))))
+    if flag is False:
+        return False
+    prompt_txt = str(scene.get("image_prompt", ""))
+    return bool(EMPTY_HINTS.search(prompt_txt)) and not bool(PERSON_HINTS.search(prompt_txt))
 
 
-def build_image_prompt(scene_prompt: str, style_prefix: str, era_constraints: str, empty: bool) -> str:
-    """Flux icin son prompt: bos sahnede insan yasagi, her sahnede yazi yasagi, tarihsel tutarlilik."""
-    scene_prompt = scene_prompt.strip().rstrip(".")
-    style_prefix = style_prefix.strip().rstrip(".")
-    era_constraints = era_constraints.strip().rstrip(".")
-    lowered = scene_prompt.lower()
+def build_positive_prompt(scene_prompt: str, style_prefix: str, era_constraints: str, empty: bool) -> str:
+    """Yalnizca gorunmesi istenen somut detaylari iceren temiz pozitif prompt olusturur."""
+    clean_scene = sanitize_positive_prompt(scene_prompt)
+    clean_style = sanitize_positive_prompt(style_prefix)
+    clean_era = sanitize_positive_prompt(era_constraints)
 
     if empty:
-        parts = [style_prefix]
-        if EMPTY_PHRASE not in lowered:
-            parts.append(EMPTY_PHRASE)
-        parts.append(scene_prompt)
-        parts.append(f"Historically accurate period details, buildings, objects and materials only, no figures: {era_constraints}")
-        parts.append(
-            "Photorealistic cinema frame, grounded realistic lighting, natural weathered textures, "
-            "historically accurate, no anachronisms"
-        )
+        parts = [
+            clean_style,
+            "Uninhabited still-life architectural frame, empty quiet scene",
+            clean_scene,
+            f"Authentic historical materials, architecture and objects: {clean_era}",
+            "Photorealistic 35mm documentary cinema frame, natural weathered unmarked surfaces, realistic overcast lighting",
+        ]
     else:
-        parts = [style_prefix, scene_prompt, f"Historically accurate for the era, no anachronisms: {era_constraints}"]
-        parts.append(
-            "Photorealistic cinema frame, grounded realistic lighting, natural imperfections, no plastic skin"
-        )
-
-    if NO_TEXT_PHRASE not in lowered:
-        parts.append(NO_TEXT_PHRASE)
-    parts.append("no letters, no watermark")
-    return ". ".join(parts) + "."
+        parts = [
+            clean_style,
+            clean_scene,
+            f"Historically authentic period details: {clean_era}",
+            "Photorealistic 35mm documentary cinema frame, natural weathered textures, realistic lighting",
+        ]
+    return ". ".join(p for p in parts if p) + "."
 
 
-def generate_image(scene_prompt: str, style_prefix: str, era_constraints: str, out_path: str, empty: bool = False):
-    global CF_SUPPORTS_DIMS
-    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+def build_negative_prompt(empty: bool) -> str:
+    """Phoenix 1.0 icin yasakli oge listesi (bos sahnelerde insan/siluet engeli eklenir)."""
+    if empty:
+        return EMPTY_NEGATIVE_PREFIX + BASE_NEGATIVE_PROMPT
+    return BASE_NEGATIVE_PROMPT
+
+
+def _extract_image_bytes(resp: requests.Response) -> bytes:
+    ctype = resp.headers.get("content-type", "").lower()
+    if "application/json" in ctype:
+        data = resp.json()
+        img_b64 = data["result"]["image"]
+        return base64.b64decode(img_b64)
+    return resp.content
+
+
+def _generate_with_phoenix(positive_prompt: str, negative_prompt: str, raw_path: str) -> tuple:
+    global CF_PHOENIX_AVAILABLE
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/{PRIMARY_IMAGE_MODEL}"
+    headers = {"Authorization": f"Bearer {CF_TOKEN}", "Content-Type": "application/json"}
+    payload = {
+        "prompt": positive_prompt,
+        "negative_prompt": negative_prompt,
+        "width": 1024,
+        "height": 576,
+        "num_steps": 20,
+        "guidance": 4.5,
+    }
+
+    last_error = ""
+    for attempt in range(1, 3):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=(15, 110))
+            if not resp.ok:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:220]}"
+                print(f"PHOENIX UYARI (deneme {attempt}/2): {last_error}")
+                if resp.status_code in (400, 403, 404):
+                    CF_PHOENIX_AVAILABLE = False
+                    return False, last_error
+                time.sleep(attempt * 3)
+                continue
+
+            img_bytes = _extract_image_bytes(resp)
+            if len(img_bytes) < 2000:
+                last_error = f"Bos veya bozuk yanit ({len(img_bytes)} byte)"
+                print(f"PHOENIX UYARI (deneme {attempt}/2): {last_error}")
+                time.sleep(2)
+                continue
+
+            with open(raw_path, "wb") as f:
+                f.write(img_bytes)
+            return True, ""
+        except Exception as e:
+            last_error = str(e)
+            print(f"PHOENIX UYARI (deneme {attempt}/2): {last_error}")
+            time.sleep(attempt * 3)
+
+    return False, last_error
+
+
+def _generate_with_flux(positive_prompt: str, raw_path: str) -> tuple:
+    global CF_FLUX_SUPPORTS_DIMS
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/{FALLBACK_IMAGE_MODEL}"
     headers = {"Authorization": f"Bearer {CF_TOKEN}", "Content-Type": "application/json"}
 
-    full_prompt = build_image_prompt(scene_prompt, style_prefix, era_constraints, empty)
-    raw_path = out_path + ".raw.jpg"
-
-    last_error = None
+    last_error = ""
     for attempt in range(1, 5):
-        payload = {"prompt": full_prompt, "steps": 8}
-        if CF_SUPPORTS_DIMS:
+        payload = {"prompt": positive_prompt, "steps": 8}
+        if CF_FLUX_SUPPORTS_DIMS:
             payload["width"] = 1344
             payload["height"] = 768
 
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=(15, 90))
             if not resp.ok:
-                if CF_SUPPORTS_DIMS and resp.status_code == 400:
-                    print("Cloudflare ozel boyut desteklemedi, standart 1024x1024 + 8 step moduna geciliyor...")
-                    CF_SUPPORTS_DIMS = False
+                if CF_FLUX_SUPPORTS_DIMS and resp.status_code == 400:
+                    print("Flux ozel boyut desteklemedi, standart 1024x1024 + 8 step moduna geciliyor...")
+                    CF_FLUX_SUPPORTS_DIMS = False
                     continue
                 last_error = f"HTTP {resp.status_code}: {resp.text[:220]}"
-                print(f"CLOUDFLARE UYARI (deneme {attempt}/4): {last_error}")
+                print(f"FLUX UYARI (deneme {attempt}/4): {last_error}")
                 time.sleep(attempt * 3)
                 continue
 
-            ctype = resp.headers.get("content-type", "")
-            if "application/json" in ctype:
-                img_b64 = resp.json()["result"]["image"]
-                img_bytes = base64.b64decode(img_b64)
-            else:
-                img_bytes = resp.content
+            img_bytes = _extract_image_bytes(resp)
+            if len(img_bytes) < 2000:
+                last_error = f"Bos veya bozuk yanit ({len(img_bytes)} byte)"
+                print(f"FLUX UYARI (deneme {attempt}/4): {last_error}")
+                time.sleep(2)
+                continue
 
             with open(raw_path, "wb") as f:
                 f.write(img_bytes)
-
-            prepare_widescreen_image(raw_path, out_path)
-            if os.path.exists(raw_path):
-                os.remove(raw_path)
-            return
-
+            return True, ""
         except Exception as e:
             last_error = str(e)
-            print(f"CLOUDFLARE UYARI (deneme {attempt}/4): {last_error}")
+            print(f"FLUX UYARI (deneme {attempt}/4): {last_error}")
             time.sleep(attempt * 3)
 
-    raise RuntimeError(f"Gorsel uretimi basarisiz: {last_error}")
+    return False, last_error
+
+
+def generate_image(scene_prompt: str, style_prefix: str, era_constraints: str, out_path: str, empty: bool = False):
+    positive_prompt = build_positive_prompt(scene_prompt, style_prefix, era_constraints, empty)
+    negative_prompt = build_negative_prompt(empty)
+    raw_path = out_path + ".raw.img"
+
+    phoenix_err = ""
+    if CF_PHOENIX_AVAILABLE:
+        ok, phoenix_err = _generate_with_phoenix(positive_prompt, negative_prompt, raw_path)
+        if ok:
+            try:
+                prepare_widescreen_image(raw_path, out_path)
+                if os.path.exists(raw_path):
+                    os.remove(raw_path)
+                IMAGE_STATS["primary"] += 1
+                print(f"  -> Gorsel hazir [{PRIMARY_IMAGE_MODEL}]")
+                return
+            except Exception as e:
+                phoenix_err = f"Gorsel isleme hatasi: {e}"
+                print(f"PHOENIX UYARI: {phoenix_err}")
+                if os.path.exists(raw_path):
+                    os.remove(raw_path)
+
+        print(f"  -> {PRIMARY_IMAGE_MODEL} basarisiz, yedek modele geciliyor: {FALLBACK_IMAGE_MODEL}")
+
+    ok, flux_err = _generate_with_flux(positive_prompt, raw_path)
+    if ok:
+        prepare_widescreen_image(raw_path, out_path)
+        if os.path.exists(raw_path):
+            os.remove(raw_path)
+        IMAGE_STATS["fallback"] += 1
+        print(f"  -> Gorsel hazir [{FALLBACK_IMAGE_MODEL} yedek]")
+        return
+
+    raise RuntimeError(f"Gorsel uretimi basarisiz. Phoenix: {phoenix_err} | Flux: {flux_err}")
 
 
 async def _edge_tts_stream(text: str, voice: str, out_mp3: str, rate: str):
@@ -864,6 +985,7 @@ def make_thumbnail(img_path: str, title: str, out_png: str):
 
 def main():
     print(f"=== 16:9 Uzun Video Fabrikasi Basladi | Konu: {TOPIC} | Hedef: ~{DURATION_MIN} dk ===")
+    print(f"Gorsel motoru: {PRIMARY_IMAGE_MODEL} (yedek: {FALLBACK_IMAGE_MODEL})")
     script = generate_script(TOPIC, DURATION_MIN)
     with open("output/senaryo.json", "w", encoding="utf-8") as f:
         json.dump(script, f, ensure_ascii=False, indent=2)
@@ -871,7 +993,7 @@ def main():
     vb = script.get("visual_bible", {})
     style_prefix = vb.get(
         "style_prefix",
-        "35mm historical documentary film still, muted earthy cinema palette, realistic overcast and firelight, film grain, 16:9 widescreen",
+        "35mm historical documentary film still, muted earthy cinema palette, realistic overcast and lantern light, film grain, 16:9 widescreen",
     )
     era_constraints = vb.get("era_constraints", "Historically authentic costumes, architecture, and props")
 
@@ -890,7 +1012,7 @@ def main():
         img_prompt = sc["image_prompt"].strip()
         empty = is_empty_scene(sc)
         if empty:
-            print("  -> Bos mekan sahnesi: insan yasagi aktif")
+            print("  -> Bos mekan sahnesi: negative_prompt insan/siluet engeli aktif")
 
         generate_image(img_prompt, style_prefix, era_constraints, img_path, empty=empty)
         word_events = make_tts_with_words(narration, mp3_path)
@@ -908,6 +1030,11 @@ def main():
         scene_dialogues = group_word_events(word_events, current_time, narration, speech_dur)
         all_dialogues.extend(scene_dialogues)
         current_time += actual_clip_dur
+
+    print(
+        f"Gorsel motor ozeti: {IMAGE_STATS['primary']} sahne [{PRIMARY_IMAGE_MODEL}], "
+        f"{IMAGE_STATS['fallback']} sahne [{FALLBACK_IMAGE_MODEL} yedek]"
+    )
 
     print("Sahneler birlestiriliyor...")
     list_path = "work/list.txt"
@@ -967,6 +1094,7 @@ def main():
         f"YOUTUBE TITLE:\n{script['youtube_title']}\n\n"
         f"DESCRIPTION:\n{script['youtube_description']}\n\n"
         f"DURATION: {int(total_dur // 60)}m {int(total_dur % 60)}s\n"
+        f"IMAGE MODELS: primary={IMAGE_STATS['primary']} ({PRIMARY_IMAGE_MODEL}), fallback={IMAGE_STATS['fallback']} ({FALLBACK_IMAGE_MODEL})\n"
     )
     with open("output/youtube_bilgileri.txt", "w", encoding="utf-8") as f:
         f.write(meta_text)
